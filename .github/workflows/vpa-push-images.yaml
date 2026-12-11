@@ -10,8 +10,8 @@ name: VPA Build Images
 # the bump swaps the builder base image via a buildx named context, so there
 # is no fork patch to maintain and the code stays identical to upstream.
 #
-# NOTE: pushes to a fork only happen when you sync it from upstream. Use the
-# manual trigger with `ref` to build an upstream tag without syncing.
+# Uses no third-party actions, so it runs under this repository's
+# `local_only` Actions policy.
 on:
   push:
     branches:
@@ -25,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Git ref to build (tag or branch), e.g. vertical-pod-autoscaler/v1.8.1. Empty = this branch.'
+        description: 'Git ref to build. Upstream tags work, e.g. vertical-pod-autoscaler/v1.8.1. Empty = this commit.'
         required: false
         default: ''
         type: string
@@ -63,15 +63,39 @@ jobs:
       matrix:
         component: [updater, admission-controller]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
-          # `git describe` needs tags to build the image tag.
-          fetch-depth: 0
-          persist-credentials: false
+      - name: Check out source
+        env:
+          REPO: ${{ github.server_url }}/${{ github.repository }}.git
+          REF: ${{ inputs.ref || github.sha }}
+        run: |
+          set -euo pipefail
 
-      - name: Resolve image and builder base image
-        id: vars
+          # Tags are needed both to check out release refs such as
+          # vertical-pod-autoscaler/v1.8.1 and for the `git describe` that
+          # names the image. Mirror them into this fork after an upstream
+          # release with: git push <fork> 'refs/tags/vertical-pod-autoscaler/*'
+          # Blobs are fetched lazily to keep this to a few seconds.
+          git init -q .
+          git remote add origin "$REPO"
+          git fetch -q --tags --filter=blob:none origin
+
+          git checkout -q --detach "$REF"
+          git log -1 --format='building %h %s'
+
+      - name: Set up Buildx
+        # No QEMU: the builder stage runs on BUILDPLATFORM and cross-compiles
+        # with GOARCH, and the final stage only COPYs, so nothing is ever
+        # executed under emulation.
+        run: docker buildx create --use --driver docker-container --name vpa
+
+      - name: Log in to quay.io
+        env:
+          QUAY_USER: ${{ secrets.QUAY_GLASSWING_DEV_USER }}
+          QUAY_PASSWORD: ${{ secrets.QUAY_GLASSWING_DEV_PASSWORD }}
+        run: echo "$QUAY_PASSWORD" | docker login quay.io -u "$QUAY_USER" --password-stdin
+
+      - name: Build and push
+        id: push
         env:
           GO_VERSION: ${{ inputs.go_version }}
           COMPONENT: ${{ matrix.component }}
@@ -83,50 +107,34 @@ jobs:
           # illegal in an image tag, so strip them.
           described="$(git describe --tags --always | tr -d '/')"
           tag="v$(date -u +%Y%m%d)-${described}${GO_VERSION:+-go${GO_VERSION}}"
+          image="${REGISTRY}/${IMAGE_PREFIX}vpa-${COMPONENT}:${tag}"
 
-          # The named context key must match the FROM line verbatim.
-          base="$(sed -n 's/^FROM .*\(golang:[0-9.]*\) AS builder$/\1/p' \
-            "vertical-pod-autoscaler/pkg/${COMPONENT}/Dockerfile")"
-          [[ -n "$base" ]]
-
+          extra=()
           if [[ -n "$GO_VERSION" ]]; then
-            echo "build_contexts=${base}=docker-image://golang:${GO_VERSION}" >> "$GITHUB_OUTPUT"
-          else
-            echo "build_contexts=" >> "$GITHUB_OUTPUT"
+            # The named context key must match the FROM line verbatim.
+            base="$(sed -n 's/^FROM .*\(golang:[0-9.]*\) AS builder$/\1/p' \
+              "vertical-pod-autoscaler/pkg/${COMPONENT}/Dockerfile")"
+            [[ -n "$base" ]]
+            extra+=(--build-context "${base}=docker-image://golang:${GO_VERSION}")
+            echo "overriding ${base} with golang:${GO_VERSION}"
           fi
-          echo "image=${REGISTRY}/${IMAGE_PREFIX}vpa-${COMPONENT}:${tag}" >> "$GITHUB_OUTPUT"
-          echo "Building $(git rev-parse --short HEAD) with ${base}${GO_VERSION:+ -> golang:${GO_VERSION}}"
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file "vertical-pod-autoscaler/pkg/${COMPONENT}/Dockerfile" \
+            --tag "$image" \
+            --provenance=false \
+            --metadata-file metadata.json \
+            --push \
+            "${extra[@]}" \
+            vertical-pod-autoscaler
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Log in to quay.io
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: quay.io
-          username: ${{ secrets.QUAY_GLASSWING_DEV_USER }}
-          password: ${{ secrets.QUAY_GLASSWING_DEV_PASSWORD }}
-
-      - name: Build and push
-        id: push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: vertical-pod-autoscaler
-          file: vertical-pod-autoscaler/pkg/${{ matrix.component }}/Dockerfile
-          build-contexts: ${{ steps.vars.outputs.build_contexts }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: false
-          tags: ${{ steps.vars.outputs.image }}
-          cache-from: type=gha,scope=vpa-${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=vpa-${{ matrix.component }}
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "digest=$(jq -r '."containerimage.digest"' metadata.json)" >> "$GITHUB_OUTPUT"
 
       - name: Verify the Go toolchain stamped in the binary
         env:
-          IMAGE: ${{ steps.vars.outputs.image }}
+          IMAGE: ${{ steps.push.outputs.image }}
           DIGEST: ${{ steps.push.outputs.digest }}
           COMPONENT: ${{ matrix.component }}
           EXPECTED: ${{ inputs.go_version }}
