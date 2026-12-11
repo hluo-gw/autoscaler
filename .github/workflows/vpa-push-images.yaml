@@ -36,14 +36,15 @@ on:
         type: string
 
 env:
-  # Dev namespace images are built into. Promotion to quay.io/glasswing is a
-  # separate, digest-pinned step owned by glasswing-client.
-  REGISTRY: quay.io/glasswing_dev
-  # quay.io has a flat namespace, so personal test images are prefixed rather
-  # than nested (quay.io rejects nested repository names outright).
-  # TODO(testing): drop this prefix once this is no longer a personal test
-  # setup, so images are published as glasswing_dev/vpa-*.
-  IMAGE_PREFIX: hoyho-
+  # All components go into one repository, with the component in the tag
+  # (quay.io/glasswing_dev/hoyho:<version>-vpa-updater), matching how dev
+  # images are pushed by hand today. Pushing to glasswing_dev/vpa-* instead
+  # would need repositories created in the org first, which the dev
+  # credentials used here cannot do.
+  # TODO(testing): once this is no longer a personal test setup, create
+  # glasswing_dev/vpa-updater and glasswing_dev/vpa-admission-controller and
+  # publish there, one repository per component.
+  REPO: quay.io/glasswing_dev/hoyho
 
 # FIXME(testing): this workflow lives in a personal fork, so the
 # QUAY_GLASSWING_DEV_* robot credentials below are stored in a personal repo's
@@ -106,8 +107,8 @@ jobs:
           # repo contain slashes (vertical-pod-autoscaler/v1.8.1), which are
           # illegal in an image tag, so strip them.
           described="$(git describe --tags --always | tr -d '/')"
-          tag="v$(date -u +%Y%m%d)-${described}${GO_VERSION:+-go${GO_VERSION}}"
-          image="${REGISTRY}/${IMAGE_PREFIX}vpa-${COMPONENT}:${tag}"
+          tag="v$(date -u +%Y%m%d)-${described}${GO_VERSION:+-go${GO_VERSION}}-vpa-${COMPONENT}"
+          image="${REPO}:${tag}"
 
           extra=()
           if [[ -n "$GO_VERSION" ]]; then
