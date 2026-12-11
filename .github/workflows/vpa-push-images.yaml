@@ -56,9 +56,56 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        env:
+          REPO: ${{ github.server_url }}/${{ github.repository }}.git
+          REF: ${{ inputs.ref || github.sha }}
+        run: |
+          set -euo pipefail
+
+          git init -q .
+          git remote add origin "$REPO"
+          git fetch -q --tags --filter=blob:none origin
+          git checkout -q --detach "$REF"
+          git log -1 --format='testing %h %s'
+
+      - name: Run unit tests
+        env:
+          GO_VERSION: ${{ inputs.go_version }}
+        run: |
+          set -euo pipefail
+
+          # Test with the toolchain the images will ship with, not the one
+          # preinstalled on the runner.
+          go_version="$GO_VERSION"
+          if [[ -z "$go_version" ]]; then
+            go_version="$(sed -n 's/^FROM .*golang:\([0-9.]*\) AS builder$/\1/p' \
+              vertical-pod-autoscaler/pkg/updater/Dockerfile)"
+          fi
+          [[ -n "$go_version" ]]
+          echo "testing with go${go_version}"
+
+          # Go fetches the pinned toolchain itself. This also fails fast if the
+          # requested version is older than the module's go directive, which
+          # would break the image build too.
+          export GOTOOLCHAIN="go${go_version}"
+          go version
+
+          # Mirrors hack/go-unit-tests-vpa.sh. test/ is a separate module, so
+          # the e2e suite is excluded from ./... and only compile-checked.
+          cd vertical-pod-autoscaler
+          go test -count=1 -race ./...
+          cd test/e2e
+          go test -run=None ./...
+
   build:
     name: ${{ matrix.component }}
     runs-on: ubuntu-latest
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -133,7 +180,7 @@ jobs:
           echo "image=${image}" >> "$GITHUB_OUTPUT"
           echo "digest=$(jq -r '."containerimage.digest"' metadata.json)" >> "$GITHUB_OUTPUT"
 
-      - name: Verify the Go toolchain stamped in the binary
+      - name: Smoke test and verify the Go toolchain stamped in the binary
         env:
           IMAGE: ${{ steps.push.outputs.image }}
           DIGEST: ${{ steps.push.outputs.digest }}
@@ -143,6 +190,11 @@ jobs:
           set -euo pipefail
 
           docker pull --platform linux/amd64 -q "$IMAGE"
+
+          # The binary has to at least start and parse flags. Only amd64 is
+          # checked; running the arm64 variant would need QEMU.
+          docker run --rm --platform linux/amd64 "$IMAGE" --help >/dev/null
+
           cid="$(docker create --platform linux/amd64 "$IMAGE")"
           docker cp "$cid:/${COMPONENT}" ./binary
           docker rm "$cid" >/dev/null
