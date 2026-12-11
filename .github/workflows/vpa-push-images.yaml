@@ -198,14 +198,18 @@ jobs:
         docker pull --platform linux/amd64 -q "$IMAGE"
 
         # The binary has to at least start and parse flags. Only amd64 is
-        # checked; running the arm64 variant would need QEMU.
-        docker run --rm --platform linux/amd64 "$IMAGE" --help >/dev/null
+        # checked; running the arm64 variant would need QEMU. Usage goes to
+        # stderr, which is just noise in the log.
+        docker run --rm --platform linux/amd64 "$IMAGE" --help >/dev/null 2>&1
+        echo "smoke test ok"
 
         cid="$(docker create --platform linux/amd64 "$IMAGE")"
         docker cp "$cid:/${COMPONENT}" ./binary
         docker rm "$cid" >/dev/null
 
-        got="$(go version -m ./binary | head -1 | awk '{print $2}')"
+        # Plain `go version` prints one line, unlike `go version -m`, whose
+        # long output would SIGPIPE a `head -1` under pipefail.
+        got="$(go version ./binary | awk '{print $2}')"
         echo "${IMAGE} is built with ${got}"
 
         if [[ -n "$EXPECTED" && "$got" != "go${EXPECTED}" ]]; then
