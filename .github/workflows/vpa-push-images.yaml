@@ -1,0 +1,155 @@
+name: VPA Build Images
+
+# Fork equivalent of the upstream `post-autoscaler-push-vpa-images` Prow
+# postsubmit (vertical-pod-autoscaler/cloudbuild.yaml): builds the VPA
+# components on every push and tags them v<date>-<git describe>.
+#
+# On top of that, a manual run can build any upstream ref with a newer Go
+# toolchain than the release pinned, to clear Go CVEs reported against the
+# toolchain version stamped in the binary. The VPA source is used verbatim:
+# the bump swaps the builder base image via a buildx named context, so there
+# is no fork patch to maintain and the code stays identical to upstream.
+#
+# NOTE: pushes to a fork only happen when you sync it from upstream. Use the
+# manual trigger with `ref` to build an upstream tag without syncing.
+on:
+  push:
+    branches:
+      - gw_main
+      - master
+      - 'vpa-release-*'
+    paths:
+      - 'vertical-pod-autoscaler/**'
+      - '!vertical-pod-autoscaler/**/*.md'
+      - '.github/workflows/vpa-push-images.yaml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref to build (tag or branch), e.g. vertical-pod-autoscaler/v1.8.1. Empty = this branch.'
+        required: false
+        default: ''
+        type: string
+      go_version:
+        description: 'Go version to build with, e.g. 1.26.12. Empty = whatever the Dockerfile pins.'
+        required: false
+        default: ''
+        type: string
+
+env:
+  # Dev namespace images are built into. Promotion to quay.io/glasswing is a
+  # separate, digest-pinned step owned by glasswing-client.
+  REGISTRY: quay.io/glasswing_dev
+  # quay.io has a flat namespace, so personal test images are prefixed rather
+  # than nested (quay.io rejects nested repository names outright).
+  # TODO(testing): drop this prefix once this is no longer a personal test
+  # setup, so images are published as glasswing_dev/vpa-*.
+  IMAGE_PREFIX: hoyho-
+
+# FIXME(testing): this workflow lives in a personal fork, so the
+# QUAY_GLASSWING_DEV_* robot credentials below are stored in a personal repo's
+# Actions secrets. Move the fork under the GlasswingCloud org (or build these
+# images from a repo the org owns) before anything but test images is published
+# from here.
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.component }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [updater, admission-controller]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          # `git describe` needs tags to build the image tag.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve image and builder base image
+        id: vars
+        env:
+          GO_VERSION: ${{ inputs.go_version }}
+          COMPONENT: ${{ matrix.component }}
+        run: |
+          set -euo pipefail
+
+          # Same scheme as upstream: v<date>-<git describe>. Tag names in this
+          # repo contain slashes (vertical-pod-autoscaler/v1.8.1), which are
+          # illegal in an image tag, so strip them.
+          described="$(git describe --tags --always | tr -d '/')"
+          tag="v$(date -u +%Y%m%d)-${described}${GO_VERSION:+-go${GO_VERSION}}"
+
+          # The named context key must match the FROM line verbatim.
+          base="$(sed -n 's/^FROM .*\(golang:[0-9.]*\) AS builder$/\1/p' \
+            "vertical-pod-autoscaler/pkg/${COMPONENT}/Dockerfile")"
+          [[ -n "$base" ]]
+
+          if [[ -n "$GO_VERSION" ]]; then
+            echo "build_contexts=${base}=docker-image://golang:${GO_VERSION}" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_contexts=" >> "$GITHUB_OUTPUT"
+          fi
+          echo "image=${REGISTRY}/${IMAGE_PREFIX}vpa-${COMPONENT}:${tag}" >> "$GITHUB_OUTPUT"
+          echo "Building $(git rev-parse --short HEAD) with ${base}${GO_VERSION:+ -> golang:${GO_VERSION}}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to quay.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_GLASSWING_DEV_USER }}
+          password: ${{ secrets.QUAY_GLASSWING_DEV_PASSWORD }}
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: vertical-pod-autoscaler
+          file: vertical-pod-autoscaler/pkg/${{ matrix.component }}/Dockerfile
+          build-contexts: ${{ steps.vars.outputs.build_contexts }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.vars.outputs.image }}
+          cache-from: type=gha,scope=vpa-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=vpa-${{ matrix.component }}
+
+      - name: Verify the Go toolchain stamped in the binary
+        env:
+          IMAGE: ${{ steps.vars.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          COMPONENT: ${{ matrix.component }}
+          EXPECTED: ${{ inputs.go_version }}
+        run: |
+          set -euo pipefail
+
+          docker pull --platform linux/amd64 -q "$IMAGE"
+          cid="$(docker create --platform linux/amd64 "$IMAGE")"
+          docker cp "$cid:/${COMPONENT}" ./binary
+          docker rm "$cid" >/dev/null
+
+          got="$(go version -m ./binary | head -1 | awk '{print $2}')"
+          echo "${IMAGE} is built with ${got}"
+
+          if [[ -n "$EXPECTED" && "$got" != "go${EXPECTED}" ]]; then
+            echo "::error::expected go${EXPECTED}, got ${got}"
+            exit 1
+          fi
+
+          {
+            echo "| image | digest | go |"
+            echo "|---|---|---|"
+            echo "| \`${IMAGE}\` | \`${DIGEST}\` | ${got} |"
+            echo ""
+            echo "Promote with: \`skopeo copy --all docker://${IMAGE%:*}@${DIGEST} docker://quay.io/glasswing/vpa-${COMPONENT}:<version>\`"
+          } >> "$GITHUB_STEP_SUMMARY"
