@@ -10,8 +10,10 @@ name: VPA Build Images
 # the bump swaps the builder base image via a buildx named context, so there
 # is no fork patch to maintain and the code stays identical to upstream.
 #
-# Uses no third-party actions, so it runs under this repository's
-# `local_only` Actions policy.
+# NOTE: pushes to a fork only happen when you sync it from upstream, and only
+# refs that exist in this fork can be built. Mirror upstream release tags with
+#   git push <fork> 'refs/tags/vertical-pod-autoscaler/*'
+# so that `ref` resolves and `git describe` can name the image.
 on:
   push:
     branches:
@@ -25,7 +27,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Git ref to build. Upstream tags work, e.g. vertical-pod-autoscaler/v1.8.1. Empty = this commit.'
+        description: 'Git ref to build, e.g. vertical-pod-autoscaler/v1.8.1. Empty = this branch.'
         required: false
         default: ''
         type: string
@@ -58,159 +60,163 @@ permissions:
 jobs:
   test:
     name: unit tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - name: Check out source
-        env:
-          REPO: ${{ github.server_url }}/${{ github.repository }}.git
-          REF: ${{ inputs.ref || github.sha }}
-        run: |
-          set -euo pipefail
+    - name: Check out code
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ inputs.ref }}
+        # Tags are needed to resolve release refs and to name the image.
+        fetch-depth: 0
+        persist-credentials: false
 
-          git init -q .
-          git remote add origin "$REPO"
-          git fetch -q --tags --filter=blob:none origin
-          git checkout -q --detach "$REF"
-          git log -1 --format='testing %h %s'
+    - name: Resolve Go version
+      id: go
+      env:
+        GO_VERSION: ${{ inputs.go_version }}
+      run: |
+        set -euo pipefail
 
-      - name: Run unit tests
-        env:
-          GO_VERSION: ${{ inputs.go_version }}
-        run: |
-          set -euo pipefail
+        # Test with the toolchain the images will ship with.
+        version="$GO_VERSION"
+        if [[ -z "$version" ]]; then
+          version="$(sed -n 's/^FROM .*golang:\([0-9.]*\) AS builder$/\1/p' \
+            vertical-pod-autoscaler/pkg/updater/Dockerfile)"
+        fi
+        [[ -n "$version" ]]
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-          # Test with the toolchain the images will ship with, not the one
-          # preinstalled on the runner.
-          go_version="$GO_VERSION"
-          if [[ -z "$go_version" ]]; then
-            go_version="$(sed -n 's/^FROM .*golang:\([0-9.]*\) AS builder$/\1/p' \
-              vertical-pod-autoscaler/pkg/updater/Dockerfile)"
-          fi
-          [[ -n "$go_version" ]]
-          echo "testing with go${go_version}"
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        go-version: ${{ steps.go.outputs.version }}
+        cache: false
 
-          # Go fetches the pinned toolchain itself. This also fails fast if the
-          # requested version is older than the module's go directive, which
-          # would break the image build too.
-          export GOTOOLCHAIN="go${go_version}"
-          go version
+    - name: Cache Go build
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: "go-build-vpa-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('vertical-pod-autoscaler/**/go.sum') }}"
+        restore-keys: |
+          go-build-vpa-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-
 
-          # Mirrors hack/go-unit-tests-vpa.sh. test/ is a separate module, so
-          # the e2e suite is excluded from ./... and only compile-checked.
-          cd vertical-pod-autoscaler
-          go test -count=1 -race ./...
-          cd test/e2e
-          go test -run=None ./...
+    - name: Run unit tests
+      env:
+        # Fail if the module needs a newer Go than the one being shipped,
+        # rather than silently testing on an upgraded toolchain.
+        GOTOOLCHAIN: local
+      run: |
+        set -euo pipefail
+
+        go version
+
+        # Mirrors hack/go-unit-tests-vpa.sh. test/ is a separate module, so
+        # the e2e suite is excluded from ./... and only compile-checked.
+        cd vertical-pod-autoscaler
+        go test -count=1 -race ./...
+        cd test/e2e
+        go test -run=None ./...
 
   build:
     name: ${{ matrix.component }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: test
     strategy:
       fail-fast: false
       matrix:
         component: [updater, admission-controller]
     steps:
-      - name: Check out source
-        env:
-          REPO: ${{ github.server_url }}/${{ github.repository }}.git
-          REF: ${{ inputs.ref || github.sha }}
-        run: |
-          set -euo pipefail
+    - name: Check out code
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ inputs.ref }}
+        # `git describe` needs tags to name the image.
+        fetch-depth: 0
+        persist-credentials: false
 
-          # Tags are needed both to check out release refs such as
-          # vertical-pod-autoscaler/v1.8.1 and for the `git describe` that
-          # names the image. Mirror them into this fork after an upstream
-          # release with: git push <fork> 'refs/tags/vertical-pod-autoscaler/*'
-          # Blobs are fetched lazily to keep this to a few seconds.
-          git init -q .
-          git remote add origin "$REPO"
-          git fetch -q --tags --filter=blob:none origin
+    - name: Set up Buildx
+      # No QEMU: the builder stage runs on BUILDPLATFORM and cross-compiles
+      # with GOARCH, and the final stage only COPYs, so nothing is ever
+      # executed under emulation.
+      run: docker buildx create --use --driver docker-container --name vpa
 
-          git checkout -q --detach "$REF"
-          git log -1 --format='building %h %s'
+    - name: Log in to quay.io/glasswing_dev
+      env:
+        QUAY_USER: ${{ secrets.QUAY_GLASSWING_DEV_USER }}
+        QUAY_PASSWORD: ${{ secrets.QUAY_GLASSWING_DEV_PASSWORD }}
+      run: echo "$QUAY_PASSWORD" | docker login quay.io -u "$QUAY_USER" --password-stdin
 
-      - name: Set up Buildx
-        # No QEMU: the builder stage runs on BUILDPLATFORM and cross-compiles
-        # with GOARCH, and the final stage only COPYs, so nothing is ever
-        # executed under emulation.
-        run: docker buildx create --use --driver docker-container --name vpa
+    - name: Build and push
+      id: push
+      env:
+        GO_VERSION: ${{ inputs.go_version }}
+        COMPONENT: ${{ matrix.component }}
+      run: |
+        set -euo pipefail
 
-      - name: Log in to quay.io
-        env:
-          QUAY_USER: ${{ secrets.QUAY_GLASSWING_DEV_USER }}
-          QUAY_PASSWORD: ${{ secrets.QUAY_GLASSWING_DEV_PASSWORD }}
-        run: echo "$QUAY_PASSWORD" | docker login quay.io -u "$QUAY_USER" --password-stdin
+        # Same scheme as upstream: v<date>-<git describe>. Tag names in this
+        # repo contain slashes (vertical-pod-autoscaler/v1.8.1), which are
+        # illegal in an image tag, so strip them.
+        described="$(git describe --tags --always | tr -d '/')"
+        tag="v$(date -u +%Y%m%d)-${described}${GO_VERSION:+-go${GO_VERSION}}-vpa-${COMPONENT}"
+        image="${REPO}:${tag}"
 
-      - name: Build and push
-        id: push
-        env:
-          GO_VERSION: ${{ inputs.go_version }}
-          COMPONENT: ${{ matrix.component }}
-        run: |
-          set -euo pipefail
+        extra=()
+        if [[ -n "$GO_VERSION" ]]; then
+          # The named context key must match the FROM line verbatim.
+          base="$(sed -n 's/^FROM .*\(golang:[0-9.]*\) AS builder$/\1/p' \
+            "vertical-pod-autoscaler/pkg/${COMPONENT}/Dockerfile")"
+          [[ -n "$base" ]]
+          extra+=(--build-context "${base}=docker-image://golang:${GO_VERSION}")
+          echo "overriding ${base} with golang:${GO_VERSION}"
+        fi
 
-          # Same scheme as upstream: v<date>-<git describe>. Tag names in this
-          # repo contain slashes (vertical-pod-autoscaler/v1.8.1), which are
-          # illegal in an image tag, so strip them.
-          described="$(git describe --tags --always | tr -d '/')"
-          tag="v$(date -u +%Y%m%d)-${described}${GO_VERSION:+-go${GO_VERSION}}-vpa-${COMPONENT}"
-          image="${REPO}:${tag}"
+        docker buildx build \
+          --platform linux/amd64,linux/arm64 \
+          --file "vertical-pod-autoscaler/pkg/${COMPONENT}/Dockerfile" \
+          --tag "$image" \
+          --provenance=false \
+          --metadata-file metadata.json \
+          --push \
+          "${extra[@]}" \
+          vertical-pod-autoscaler
 
-          extra=()
-          if [[ -n "$GO_VERSION" ]]; then
-            # The named context key must match the FROM line verbatim.
-            base="$(sed -n 's/^FROM .*\(golang:[0-9.]*\) AS builder$/\1/p' \
-              "vertical-pod-autoscaler/pkg/${COMPONENT}/Dockerfile")"
-            [[ -n "$base" ]]
-            extra+=(--build-context "${base}=docker-image://golang:${GO_VERSION}")
-            echo "overriding ${base} with golang:${GO_VERSION}"
-          fi
+        echo "image=${image}" >> "$GITHUB_OUTPUT"
+        echo "digest=$(jq -r '."containerimage.digest"' metadata.json)" >> "$GITHUB_OUTPUT"
 
-          docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            --file "vertical-pod-autoscaler/pkg/${COMPONENT}/Dockerfile" \
-            --tag "$image" \
-            --provenance=false \
-            --metadata-file metadata.json \
-            --push \
-            "${extra[@]}" \
-            vertical-pod-autoscaler
+    - name: Smoke test and verify the Go toolchain stamped in the binary
+      env:
+        IMAGE: ${{ steps.push.outputs.image }}
+        DIGEST: ${{ steps.push.outputs.digest }}
+        COMPONENT: ${{ matrix.component }}
+        EXPECTED: ${{ inputs.go_version }}
+      run: |
+        set -euo pipefail
 
-          echo "image=${image}" >> "$GITHUB_OUTPUT"
-          echo "digest=$(jq -r '."containerimage.digest"' metadata.json)" >> "$GITHUB_OUTPUT"
+        docker pull --platform linux/amd64 -q "$IMAGE"
 
-      - name: Smoke test and verify the Go toolchain stamped in the binary
-        env:
-          IMAGE: ${{ steps.push.outputs.image }}
-          DIGEST: ${{ steps.push.outputs.digest }}
-          COMPONENT: ${{ matrix.component }}
-          EXPECTED: ${{ inputs.go_version }}
-        run: |
-          set -euo pipefail
+        # The binary has to at least start and parse flags. Only amd64 is
+        # checked; running the arm64 variant would need QEMU.
+        docker run --rm --platform linux/amd64 "$IMAGE" --help >/dev/null
 
-          docker pull --platform linux/amd64 -q "$IMAGE"
+        cid="$(docker create --platform linux/amd64 "$IMAGE")"
+        docker cp "$cid:/${COMPONENT}" ./binary
+        docker rm "$cid" >/dev/null
 
-          # The binary has to at least start and parse flags. Only amd64 is
-          # checked; running the arm64 variant would need QEMU.
-          docker run --rm --platform linux/amd64 "$IMAGE" --help >/dev/null
+        got="$(go version -m ./binary | head -1 | awk '{print $2}')"
+        echo "${IMAGE} is built with ${got}"
 
-          cid="$(docker create --platform linux/amd64 "$IMAGE")"
-          docker cp "$cid:/${COMPONENT}" ./binary
-          docker rm "$cid" >/dev/null
+        if [[ -n "$EXPECTED" && "$got" != "go${EXPECTED}" ]]; then
+          echo "::error::expected go${EXPECTED}, got ${got}"
+          exit 1
+        fi
 
-          got="$(go version -m ./binary | head -1 | awk '{print $2}')"
-          echo "${IMAGE} is built with ${got}"
-
-          if [[ -n "$EXPECTED" && "$got" != "go${EXPECTED}" ]]; then
-            echo "::error::expected go${EXPECTED}, got ${got}"
-            exit 1
-          fi
-
-          {
-            echo "| image | digest | go |"
-            echo "|---|---|---|"
-            echo "| \`${IMAGE}\` | \`${DIGEST}\` | ${got} |"
-            echo ""
-            echo "Promote with: \`skopeo copy --all docker://${IMAGE%:*}@${DIGEST} docker://quay.io/glasswing/vpa-${COMPONENT}:<version>\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+        {
+          echo "| image | digest | go |"
+          echo "|---|---|---|"
+          echo "| \`${IMAGE}\` | \`${DIGEST}\` | ${got} |"
+          echo ""
+          echo "Promote with: \`skopeo copy --all docker://${IMAGE%:*}@${DIGEST} docker://quay.io/glasswing/vpa-${COMPONENT}:<version>\`"
+        } >> "$GITHUB_STEP_SUMMARY"
