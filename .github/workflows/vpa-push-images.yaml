@@ -1,0 +1,289 @@
+name: VPA Build Images
+
+# Fork equivalent of the upstream `post-autoscaler-push-vpa-images` Prow
+# postsubmit (vertical-pod-autoscaler/cloudbuild.yaml): builds the VPA
+# components on every push and tags them v<date>-<git describe>.
+#
+# On top of that, a manual run can build any upstream ref with a newer Go
+# toolchain than the release pinned, to clear Go CVEs reported against the
+# toolchain version stamped in the binary. The VPA source is used verbatim:
+# the bump swaps the builder base image via a buildx named context, so there
+# is no fork patch to maintain and the code stays identical to upstream.
+
+on:
+  push:
+    branches:
+      - gw_main
+      - master
+      - 'vpa-release-*'
+    paths:
+      - 'vertical-pod-autoscaler/**'
+      - '!vertical-pod-autoscaler/**/*.md'
+      - '.github/workflows/vpa-push-images.yaml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref to build, e.g. vertical-pod-autoscaler/v1.8.1. Empty = this branch.'
+        required: false
+        default: ''
+        type: string
+      go_version:
+        description: 'Go version to build with, e.g. 1.26.12. Empty = whatever the Dockerfile pins.'
+        required: false
+        default: ''
+        type: string
+
+env:
+  # All components go into one repository, with the component in the tag
+  # (quay.io/glasswing_dev/hoyho:<version>-vpa-updater), matching how dev
+  # images are pushed by hand today. Pushing to glasswing_dev/vpa-* instead
+  # would need repositories created in the org first, which the dev
+  # credentials used here cannot do.
+  # TODO(testing): once this is no longer a personal test setup, create
+  # glasswing_dev/vpa-updater and glasswing_dev/vpa-admission-controller and
+  # publish there, one repository per component.
+  REPO: quay.io/glasswing_dev/hoyho
+
+# FIXME(testing): this workflow lives in a personal fork, so the
+# QUAY_GLASSWING_DEV_* robot credentials below are stored in a personal repo's
+# Actions secrets. Move the fork under the GlasswingCloud org (or build these
+# images from a repo the org owns) before anything but test images is published
+# from here.
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: unit tests
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ inputs.ref }}
+        # Tags are needed to resolve release refs and to name the image.
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Resolve Go version
+      id: go
+      env:
+        GO_VERSION: ${{ inputs.go_version }}
+      run: |
+        set -euo pipefail
+
+        # Test with the toolchain the images will ship with.
+        version="$GO_VERSION"
+        if [[ -z "$version" ]]; then
+          version="$(sed -n 's/^FROM .*golang:\([0-9.]*\) AS builder$/\1/p' \
+            vertical-pod-autoscaler/pkg/updater/Dockerfile)"
+        fi
+        [[ -n "$version" ]]
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        go-version: ${{ steps.go.outputs.version }}
+        cache: false
+
+    - name: Cache Go build
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: "go-build-vpa-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('vertical-pod-autoscaler/**/go.sum') }}"
+        restore-keys: |
+          go-build-vpa-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-
+
+    - name: Run unit tests
+      env:
+        # Fail if the module needs a newer Go than the one being shipped,
+        # rather than silently testing on an upgraded toolchain.
+        GOTOOLCHAIN: local
+      run: |
+        set -euo pipefail
+
+        go version
+
+        # Mirrors hack/go-unit-tests-vpa.sh. test/ is a separate module, so
+        # the e2e suite is excluded from ./... and only compile-checked.
+        cd vertical-pod-autoscaler
+        go test -count=1 -race ./...
+        cd test/e2e
+        go test -run=None ./...
+
+  e2e:
+    name: e2e ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    needs: test
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [full-vpa, actuation, admission-controller, updater, recommender]
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ inputs.ref }}
+        persist-credentials: false
+
+    - name: Resolve Go version
+      id: go
+      run: |
+        set -euo pipefail
+
+        version="$(sed -n 's/^FROM .*golang:\([0-9.]*\) AS builder$/\1/p' \
+          vertical-pod-autoscaler/pkg/updater/Dockerfile)"
+        [[ -n "$version" ]]
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        go-version: ${{ steps.go.outputs.version }}
+        cache: false
+
+    - name: Install kind
+      env:
+        KIND_VERSION: v0.33.0
+      run: |
+        set -euo pipefail
+
+        # docker, go, helm, kubectl and make are already on the runner; kind is
+        # the only thing run-e2e-locally.sh needs that is not.
+        curl -fsSLo ./kind \
+          "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+        chmod +x ./kind
+        sudo mv ./kind /usr/local/bin/kind
+        kind --version
+
+    - name: Run e2e suite
+      env:
+        ARTIFACTS: ${{ runner.temp }}/artifacts
+      run: |
+        set -euo pipefail
+
+        # Builds the components from this checkout and side-loads them into
+        # kind, so the suite exercises the source being shipped rather than a
+        # published image.
+        mkdir -p "$ARTIFACTS"
+        cd vertical-pod-autoscaler
+        ./hack/run-e2e-locally.sh "${{ matrix.suite }}"
+
+    - name: Upload test artifacts
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: e2e-${{ matrix.suite }}
+        path: ${{ runner.temp }}/artifacts
+        if-no-files-found: ignore
+
+  build:
+    name: ${{ matrix.component }}
+    runs-on: ubuntu-24.04
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [updater, admission-controller]
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ inputs.ref }}
+        # `git describe` needs tags to name the image.
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Set up Buildx
+      # No QEMU: the builder stage runs on BUILDPLATFORM and cross-compiles
+      # with GOARCH, and the final stage only COPYs, so nothing is ever
+      # executed under emulation.
+      run: docker buildx create --use --driver docker-container --name vpa
+
+    - name: Log in to quay.io/glasswing_dev
+      env:
+        QUAY_USER: ${{ secrets.QUAY_GLASSWING_DEV_USER }}
+        QUAY_PASSWORD: ${{ secrets.QUAY_GLASSWING_DEV_PASSWORD }}
+      run: echo "$QUAY_PASSWORD" | docker login quay.io -u "$QUAY_USER" --password-stdin
+
+    - name: Build and push
+      id: push
+      env:
+        GO_VERSION: ${{ inputs.go_version }}
+        COMPONENT: ${{ matrix.component }}
+      run: |
+        set -euo pipefail
+
+        # Same scheme as upstream: v<date>-<git describe>. Tag names in this
+        # repo contain slashes (vertical-pod-autoscaler/v1.8.1), which are
+        # illegal in an image tag, so strip them.
+        described="$(git describe --tags --always | tr -d '/')"
+        tag="v$(date -u +%Y%m%d)-${described}${GO_VERSION:+-go${GO_VERSION}}-vpa-${COMPONENT}"
+        image="${REPO}:${tag}"
+
+        extra=()
+        if [[ -n "$GO_VERSION" ]]; then
+          # The named context key must match the FROM line verbatim.
+          base="$(sed -n 's/^FROM .*\(golang:[0-9.]*\) AS builder$/\1/p' \
+            "vertical-pod-autoscaler/pkg/${COMPONENT}/Dockerfile")"
+          [[ -n "$base" ]]
+          extra+=(--build-context "${base}=docker-image://golang:${GO_VERSION}")
+          echo "overriding ${base} with golang:${GO_VERSION}"
+        fi
+
+        docker buildx build \
+          --platform linux/amd64,linux/arm64 \
+          --file "vertical-pod-autoscaler/pkg/${COMPONENT}/Dockerfile" \
+          --tag "$image" \
+          --provenance=false \
+          --metadata-file metadata.json \
+          --push \
+          "${extra[@]}" \
+          vertical-pod-autoscaler
+
+        echo "image=${image}" >> "$GITHUB_OUTPUT"
+        echo "digest=$(jq -r '."containerimage.digest"' metadata.json)" >> "$GITHUB_OUTPUT"
+
+    - name: Smoke test and verify the Go toolchain stamped in the binary
+      env:
+        IMAGE: ${{ steps.push.outputs.image }}
+        DIGEST: ${{ steps.push.outputs.digest }}
+        COMPONENT: ${{ matrix.component }}
+        EXPECTED: ${{ inputs.go_version }}
+      run: |
+        set -euo pipefail
+
+        docker pull --platform linux/amd64 -q "$IMAGE"
+
+        # The binary has to at least start and parse flags. Only amd64 is
+        # checked; running the arm64 variant would need QEMU. Usage goes to
+        # stderr, which is just noise in the log.
+        docker run --rm --platform linux/amd64 "$IMAGE" --help >/dev/null 2>&1
+        echo "smoke test ok"
+
+        cid="$(docker create --platform linux/amd64 "$IMAGE")"
+        docker cp "$cid:/${COMPONENT}" ./binary
+        docker rm "$cid" >/dev/null
+
+        # Plain `go version` prints one line, unlike `go version -m`, whose
+        # long output would SIGPIPE a `head -1` under pipefail.
+        got="$(go version ./binary | awk '{print $2}')"
+        echo "${IMAGE} is built with ${got}"
+
+        if [[ -n "$EXPECTED" && "$got" != "go${EXPECTED}" ]]; then
+          echo "::error::expected go${EXPECTED}, got ${got}"
+          exit 1
+        fi
+
+        {
+          echo "| image | digest | go |"
+          echo "|---|---|---|"
+          echo "| \`${IMAGE}\` | \`${DIGEST}\` | ${got} |"
+          echo ""
+          echo "Promote with: \`skopeo copy --all docker://${IMAGE%:*}@${DIGEST} docker://quay.io/glasswing/vpa-${COMPONENT}:<version>\`"
+        } >> "$GITHUB_STEP_SUMMARY"
