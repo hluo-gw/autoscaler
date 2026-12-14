@@ -13,7 +13,7 @@ name: VPA Build Images
 on:
   push:
     branches:
-      - gw_main
+      - gw_ci
       - master
       - 'vpa-release-*'
     paths:
